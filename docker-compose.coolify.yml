@@ -1,0 +1,275 @@
+# Coolify deployment for the d-arken/paca fork. Every Paca service is built from this repository, so
+# changes made in the fork are what gets deployed.
+#
+# Coolify: New resource → Public repository (or GitHub App) → d-arken/paca, branch `chore/coolify-deploy`,
+# build pack "Docker Compose", compose file `/docker-compose.coolify.yml`.
+# Domain on the `gateway` service: https://paca.darkm.dev (Traefik → Caddy gateway on port 80 → api/web/realtime).
+#
+# Sign-in is Logto (d-arken/logto on Coolify: issuer https://auth.darkm.dev/oidc, console https://auth-admin.darkm.dev).
+# Paca keeps its SSO providers in the database, not in env vars:
+#   1. Logto console → Applications → Create → "Traditional web", name `paca`.
+#      Redirect URI: https://paca.darkm.dev/api/v1/auth/sso/logto/callback
+#      Post sign-out redirect URI: https://paca.darkm.dev
+#   2. Sign in to Paca as `admin` (password: SERVICE_PASSWORD_ADMIN under Environment Variables in Coolify).
+#      Administration → Settings → Single sign-on → Add provider, display name `Logto` (slug `logto`),
+#      issuer https://auth.darkm.dev/oidc, the Logto app ID and secret (paste them yourself, never in chat),
+#      turn on "Create accounts automatically".
+#   3. After your first Logto sign-in works: give that account SUPER_ADMIN, then optionally
+#      Administration → Settings → Login security → SSO-only sign-in. Recovery stays at /?admin=1.
+#
+# Coolify fills the SERVICE_* variables itself (generated once, then kept):
+#   SERVICE_FQDN_GATEWAY_80      domain, proxied to the gateway's port 80
+#   SERVICE_URL_GATEWAY          that domain with https://, used as PUBLIC_URL (the SSO callback is built from it)
+#   SERVICE_PASSWORD_POSTGRES    database password
+#   SERVICE_PASSWORD_VALKEY      Valkey password (alphanumeric, so it is safe inside REDIS_URL)
+#   SERVICE_PASSWORD_64_JWT      signs sessions (rotating it signs everyone out)
+#   SERVICE_PASSWORD_ADMIN       password of the bootstrap super admin `admin`
+#   SERVICE_HEX_64_ENCKEY        encrypts SSO client secrets, LLM API keys and plugin secrets at rest.
+#                                Never change or delete it: the stored secrets can no longer be read.
+#   SERVICE_PASSWORD_64_INTERNAL api ↔ agent-runner shared key
+#   SERVICE_USER_RUSTFS / SERVICE_PASSWORD_RUSTFS  object store credentials
+#
+# agent-runner mounts the host's Docker socket: it starts one sandbox container (plus a docker:dind sidecar)
+# per agent conversation as siblings on this host. Whoever controls agent-runner controls the host's Docker,
+# and with it every other Coolify app on the server. To run Paca without built-in agents, delete the
+# agent-runner service (external agents over MCP keep working; the local ACP bridge needs agent-runner).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=paca
+      - POSTGRES_USER=paca
+      - POSTGRES_PASSWORD=${SERVICE_PASSWORD_POSTGRES}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U paca -d paca']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # Daily gzip pg_dump into the paca-backups volume (Coolify's scheduled backups cover only standalone databases).
+  # Restore: gunzip -c <file>.sql.gz | psql -U paca -d paca   (from the Coolify terminal of `postgres`)
+  db-backup:
+    image: postgres:16-alpine
+    environment:
+      - DATABASE_URL=postgres://paca:${SERVICE_PASSWORD_POSTGRES}@postgres:5432/paca?sslmode=disable
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-7}
+      - BACKUP_CRON=${BACKUP_CRON:-0 2 * * *}
+      - TZ=${TZ:-UTC}
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        set -e
+        cat > /etc/backup.env <<EOF
+        DATABASE_URL="$$DATABASE_URL"
+        BACKUP_RETENTION_DAYS="$$BACKUP_RETENTION_DAYS"
+        EOF
+        cat > /usr/local/bin/run-backup.sh <<'EOS'
+        #!/bin/sh
+        set -e -o pipefail
+        . /etc/backup.env
+        ts="$$(date +%Y%m%d-%H%M%S)"
+        tmp="/backups/.paca-$${ts}.sql.gz.tmp"
+        out="/backups/paca-$${ts}.sql.gz"
+        if pg_dump "$$DATABASE_URL" --no-owner | gzip > "$$tmp"; then
+          mv "$$tmp" "$$out"
+          echo "Backup written: $$out"
+          find /backups -maxdepth 1 -name 'paca-*.sql.gz' -mtime "+$${BACKUP_RETENTION_DAYS}" -delete
+        else
+          echo "Backup failed at $${ts}" >&2
+          rm -f "$$tmp"
+        fi
+        EOS
+        chmod +x /usr/local/bin/run-backup.sh
+        mkdir -p /var/spool/cron/crontabs
+        echo "$$BACKUP_CRON /usr/local/bin/run-backup.sh >>/proc/1/fd/1 2>>/proc/1/fd/2" > /var/spool/cron/crontabs/root
+        echo "Database backups scheduled: $$BACKUP_CRON $$TZ (retention $$BACKUP_RETENTION_DAYS days)."
+        exec crond -f -d 8
+    volumes:
+      - paca-backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    environment:
+      - VALKEY_PASSWORD=${SERVICE_PASSWORD_VALKEY}
+    command:
+      - sh
+      - -c
+      - exec valkey-server --appendonly yes --requirepass "$$VALKEY_PASSWORD"
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ['CMD-SHELL', 'REDISCLI_AUTH="$$VALKEY_PASSWORD" valkey-cli ping | grep -q PONG']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # The rustfs image runs as uid 10001 but a new named volume is root-owned.
+  rustfs-init:
+    image: rustfs/rustfs:1.0.7
+    user: root
+    entrypoint: ['/bin/sh', '-c', 'chown -R 10001:10001 /data/rustfs0']
+    volumes:
+      - rustfs-data:/data/rustfs0
+    restart: 'no'
+    exclude_from_hc: true
+
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    environment:
+      - RUSTFS_ACCESS_KEY=${SERVICE_USER_RUSTFS}
+      - RUSTFS_SECRET_KEY=${SERVICE_PASSWORD_RUSTFS}
+      - RUSTFS_VOLUMES=/data/rustfs0
+      - RUSTFS_ADDRESS=0.0.0.0:9000
+    volumes:
+      - rustfs-data:/data/rustfs0
+    depends_on:
+      rustfs-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:9000/health']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ./services/api
+    environment:
+      - ENV=production
+      - PORT=8080
+      - DATABASE_URL=postgres://paca:${SERVICE_PASSWORD_POSTGRES}@postgres:5432/paca?sslmode=disable
+      - REDIS_URL=redis://:${SERVICE_PASSWORD_VALKEY}@valkey:6379/0
+      - JWT_SECRET=${SERVICE_PASSWORD_64_JWT}
+      - JWT_ACCESS_TTL=${JWT_ACCESS_TTL:-15m}
+      - JWT_REFRESH_TTL=${JWT_REFRESH_TTL:-168h}
+      - JWT_REFRESH_SESSION_TTL=${JWT_REFRESH_SESSION_TTL:-24h}
+      - COOKIE_SECURE=true
+      - AUTH_RATE_LIMIT_PER_MINUTE=${AUTH_RATE_LIMIT_PER_MINUTE:-20}
+      - AUTOMATION_RUN_RETENTION_DAYS=${AUTOMATION_RUN_RETENTION_DAYS:-0}
+      # Traefik (Coolify's proxy) and then the Caddy gateway each append to X-Forwarded-For.
+      - TRUSTED_PROXY_HOPS=2
+      - ADMIN_USERNAME=admin
+      - ADMIN_PASSWORD=${SERVICE_PASSWORD_ADMIN}
+      - STORAGE_PROVIDER=rustfs
+      - STORAGE_ENDPOINT=rustfs:9000
+      - STORAGE_PUBLIC_URL=${SERVICE_URL_GATEWAY}/storage
+      - STORAGE_REGION=us-east-1
+      - STORAGE_BUCKET=paca
+      - STORAGE_ACCESS_KEY_ID=${SERVICE_USER_RUSTFS}
+      - STORAGE_SECRET_ACCESS_KEY=${SERVICE_PASSWORD_RUSTFS}
+      - STORAGE_USE_SSL=false
+      - ENCRYPTION_KEY=${SERVICE_HEX_64_ENCKEY}
+      - PUBLIC_URL=${SERVICE_URL_GATEWAY}
+      - PLUGINS_STORE=local
+      - PLUGINS_WASM_DIR=/plugins
+      - PLUGINS_FRONTEND_DIR=/plugins-frontend
+      - PLUGINS_MCP_DIR=/plugins-mcp
+      - PLUGINS_SKILLS_DIR=/plugins-skills
+      - AI_AGENT_URL=http://agent-runner:8080
+      - AI_AGENT_INTERNAL_KEY=${SERVICE_PASSWORD_64_INTERNAL}
+    volumes:
+      - backend-plugins:/plugins
+      - frontend-plugins:/plugins-frontend
+      - mcp-plugins:/plugins-mcp
+      - skills-plugins:/plugins-skills
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://localhost:8080/api/healthz']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  web:
+    build:
+      context: ./apps/web
+    depends_on:
+      - api
+
+  realtime:
+    build:
+      context: ./services/realtime
+    environment:
+      - PORT=3001
+      - NODE_ENV=production
+      - API_URL=http://api:8080
+      - REDIS_URL=redis://:${SERVICE_PASSWORD_VALKEY}@valkey:6379/0
+      - CORS_ORIGINS=${SERVICE_URL_GATEWAY}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on:
+      valkey:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  # Single public entrypoint. Plain HTTP on :80 behind Traefik, which terminates TLS. Port 8080 is the
+  # internal plugin-bundle port agent-runner and the MCP server use (see deploy/caddy/Caddyfile).
+  gateway:
+    build:
+      context: ./deploy
+      dockerfile: coolify/gateway.Dockerfile
+    environment:
+      - SERVICE_FQDN_GATEWAY_80
+      - SITE_ADDRESS=:80
+      - PLUGINS_STORE=local
+    volumes:
+      - frontend-plugins:/var/www/plugins:ro
+      - mcp-plugins:/var/www/plugins-mcp:ro
+      - skills-plugins:/var/www/plugins-skills:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
+      - web
+      - realtime
+
+  agent-runner:
+    build:
+      context: ./services/agent-runner
+    environment:
+      - VALKEY_URL=redis://:${SERVICE_PASSWORD_VALKEY}@valkey:6379/0
+      - DATABASE_URL=postgres://paca:${SERVICE_PASSWORD_POSTGRES}@postgres:5432/paca?sslmode=disable
+      - INTERNAL_API_KEY=${SERVICE_PASSWORD_64_INTERNAL}
+      - PACA_API_URL=http://api:8080
+      - PACA_GATEWAY_URL=http://gateway:8080
+      - DOCKER_SOCKET=/var/run/docker.sock
+      - AGENT_SERVER_IMAGE=${AGENT_SERVER_IMAGE:-ghcr.io/paca-ai/paca-agent-server-goose:latest}
+      - PORT_POOL_START=${PORT_POOL_START:-10000}
+      - PORT_POOL_SIZE=${PORT_POOL_SIZE:-100}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-4}
+      - CHAT_SANDBOX_IDLE_TIMEOUT_MINUTES=${CHAT_SANDBOX_IDLE_TIMEOUT_MINUTES:-3}
+      - AGENT_RUNNER_ALLOWED_AGENT_IDS=*
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - ENCRYPTION_KEY=${SERVICE_HEX_64_ENCKEY}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  paca-backups:
+  valkey-data:
+  rustfs-data:
+  backend-plugins:
+  frontend-plugins:
+  mcp-plugins:
+  skills-plugins:
+  caddy-data:
+  caddy-config:
